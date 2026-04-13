@@ -3,9 +3,12 @@
 负责页面请求、数据解析和分页爬取
 """
 
+import re
 import time
 import logging
-from typing import Optional, List, Dict
+import json
+import csv
+from typing import Optional, List, Dict, Set
 from urllib.parse import urljoin
 
 import requests
@@ -30,11 +33,54 @@ class BlogCrawler:
         'Connection': 'keep-alive',
     }
     
+    CONTENT_SELECTORS: List[str] = [
+        '#cnblogs_post_body',
+        '.article-content',
+        '.post-body',
+        '.content',
+        '.entry-content',
+        '.post-content',
+        '.article-body',
+        '.blog-content',
+        'article .content',
+        'article',
+        '.post',
+        '.entry',
+        '[class*="content"]',
+        '[class*="article"]',
+    ]
+    
+    REMOVE_SELECTORS: List[str] = [
+        'script',
+        'style',
+        'nav',
+        'header',
+        'footer',
+        '.ads',
+        '.advertisement',
+        '.ad',
+        '.sidebar',
+        '.comment',
+        '.comments',
+        '.related-posts',
+        '.share-buttons',
+        '.social-share',
+        '.author-info',
+        '.post-navigation',
+        '.navigation',
+        '[class*="ad-"]',
+        '[class*="ads-"]',
+        '[id*="ad-"]',
+        '[id*="ads-"]',
+    ]
+    
     def __init__(
         self,
         delay: float = 2.0,
         timeout: int = 30,
-        max_retries: int = 3
+        max_retries: int = 3,
+        enable_dedup: bool = True,
+        fetch_content: bool = False
     ):
         """
         初始化爬虫
@@ -43,12 +89,56 @@ class BlogCrawler:
             delay: 请求间隔时间（秒），用于防止被封
             timeout: 请求超时时间（秒）
             max_retries: 最大重试次数
+            enable_dedup: 是否启用去重功能
+            fetch_content: 是否爬取文章正文
         """
         self.delay = delay
         self.timeout = timeout
         self.max_retries = max_retries
+        self.enable_dedup = enable_dedup
+        self.fetch_content = fetch_content
         self.session = requests.Session()
         self.session.headers.update(self.DEFAULT_HEADERS)
+        self._seen_urls: Set[str] = set()
+        self._total_count: int = 0
+        self._dedup_count: int = 0
+        
+    def load_history_urls(self, history_files: List[str]) -> None:
+        """
+        从历史文件加载已爬取的URL
+        
+        Args:
+            history_files: 历史文件路径列表（支持CSV和JSON格式）
+        """
+        for filepath in history_files:
+            try:
+                if filepath.endswith('.json'):
+                    self._load_urls_from_json(filepath)
+                elif filepath.endswith('.csv'):
+                    self._load_urls_from_csv(filepath)
+                else:
+                    logger.warning(f"不支持的历史文件格式: {filepath}")
+            except Exception as e:
+                logger.warning(f"加载历史文件失败 {filepath}: {e}")
+                
+        logger.info(f"从历史文件加载了 {len(self._seen_urls)} 个已爬取的URL")
+    
+    def _load_urls_from_json(self, filepath: str) -> None:
+        """从JSON文件加载URL"""
+        with open(filepath, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict) and 'url' in item:
+                        self._seen_urls.add(item['url'])
+    
+    def _load_urls_from_csv(self, filepath: str) -> None:
+        """从CSV文件加载URL"""
+        with open(filepath, 'r', encoding='utf-8-sig') as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                if 'url' in row:
+                    self._seen_urls.add(row['url'])
         
     def _make_request(self, url: str) -> Optional[BeautifulSoup]:
         """
@@ -88,6 +178,55 @@ class BlogCrawler:
                 time.sleep(wait_time)
                 
         return None
+    
+    def _clean_content(self, soup: BeautifulSoup) -> str:
+        """
+        清洗正文内容
+        
+        Args:
+            soup: BeautifulSoup对象
+            
+        Returns:
+            清洗后的正文文本
+        """
+        for selector in self.REMOVE_SELECTORS:
+            for elem in soup.select(selector):
+                elem.decompose()
+        
+        text = soup.get_text(separator='\n', strip=True)
+        text = re.sub(r'\n{3,}', '\n\n', text)
+        text = re.sub(r' {2,}', ' ', text)
+        
+        return text.strip()
+    
+    def _extract_content(self, soup: BeautifulSoup, url: str) -> str:
+        """
+        提取文章正文内容
+        
+        Args:
+            soup: BeautifulSoup对象
+            url: 文章URL（用于日志）
+            
+        Returns:
+            正文内容
+        """
+        for selector in self.CONTENT_SELECTORS:
+            elem = soup.select_one(selector)
+            if elem:
+                content = self._clean_content(elem)
+                if content and len(content) > 100:
+                    logger.info(f"正文提取成功: {url[:50]}...")
+                    return content
+        
+        body = soup.find('body')
+        if body:
+            content = self._clean_content(body)
+            if content and len(content) > 100:
+                logger.info(f"正文提取成功（使用body）: {url[:50]}...")
+                return content
+        
+        logger.warning(f"正文提取失败: {url}")
+        return ''
     
     def _extract_articles_from_list(self, soup: BeautifulSoup, base_url: str) -> List[Dict[str, str]]:
         """
@@ -205,6 +344,7 @@ class BlogCrawler:
                 'publish_time': publish_time or '未获取到发布时间',
                 'author': author or '未获取到作者',
                 'summary': summary or '未获取到摘要',
+                'content': '',
                 'url': url
             }
         except Exception as e:
@@ -243,7 +383,6 @@ class BlogCrawler:
                 time_elem = parent.select_one('.post_item_foot')
                 if time_elem:
                     time_text = time_elem.get_text()
-                    import re
                     time_match = re.search(r'\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}', time_text)
                     if time_match:
                         publish_time = time_match.group()
@@ -257,6 +396,7 @@ class BlogCrawler:
                 'publish_time': publish_time or '未获取到发布时间',
                 'author': author or '未获取到作者',
                 'summary': summary or '未获取到摘要',
+                'content': '',
                 'url': url
             }
         except Exception as e:
@@ -283,6 +423,7 @@ class BlogCrawler:
             'publish_time': '',
             'author': '',
             'summary': '',
+            'content': '',
             'url': url
         }
         
@@ -297,6 +438,10 @@ class BlogCrawler:
         
         summary = self._extract_summary(soup)
         article_info['summary'] = summary if summary else '未获取到摘要'
+        
+        if self.fetch_content:
+            content = self._extract_content(soup, url)
+            article_info['content'] = content
         
         return article_info
     
@@ -384,6 +529,61 @@ class BlogCrawler:
                 if text:
                     return text[:500]
         return ''
+    
+    def _fetch_article_content(self, url: str) -> str:
+        """
+        爬取文章详情页获取正文
+        
+        Args:
+            url: 文章URL
+            
+        Returns:
+            正文内容
+        """
+        soup = self._make_request(url)
+        if not soup:
+            logger.warning(f"无法获取正文: {url}")
+            return ''
+        
+        return self._extract_content(soup, url)
+    
+    def _dedup_articles(self, articles: List[Dict[str, str]]) -> List[Dict[str, str]]:
+        """
+        基于URL去重文章列表
+        
+        Args:
+            articles: 文章列表
+            
+        Returns:
+            去重后的文章列表
+        """
+        if not self.enable_dedup:
+            return articles
+            
+        unique_articles = []
+        for article in articles:
+            url = article.get('url', '')
+            if url and url not in self._seen_urls:
+                self._seen_urls.add(url)
+                unique_articles.append(article)
+            else:
+                self._dedup_count += 1
+                logger.debug(f"跳过重复文章: {article.get('title', '')[:30]}...")
+        
+        return unique_articles
+    
+    def get_dedup_stats(self) -> Dict[str, int]:
+        """
+        获取去重统计信息
+        
+        Returns:
+            包含总爬取数、去重后数、重复数的字典
+        """
+        return {
+            'total': self._total_count,
+            'unique': len(self._seen_urls),
+            'duplicates': self._dedup_count
+        }
     
     def _find_next_page(self, soup: BeautifulSoup, base_url: str) -> Optional[str]:
         """
@@ -501,6 +701,14 @@ class BlogCrawler:
             
             if articles_from_list:
                 logger.info(f"从列表页直接提取 {len(articles_from_list)} 篇文章")
+                
+                if self.fetch_content:
+                    for article in articles_from_list:
+                        if not article.get('content'):
+                            time.sleep(self.delay)
+                            content = self._fetch_article_content(article['url'])
+                            article['content'] = content
+                
                 all_articles.extend(articles_from_list)
                 for article in articles_from_list:
                     logger.info(f"成功提取: {article['title'][:30]}...")
@@ -529,6 +737,11 @@ class BlogCrawler:
             if current_page <= max_pages:
                 logger.info(f"等待 {self.delay} 秒后继续...")
                 time.sleep(self.delay)
-                
-        logger.info(f"爬取完成，共获取 {len(all_articles)} 篇文章")
+        
+        self._total_count = len(all_articles)
+        all_articles = self._dedup_articles(all_articles)
+        
+        stats = self.get_dedup_stats()
+        logger.info(f"爬取完成，总爬取: {stats['total']} 篇，去重后: {stats['unique']} 篇，重复: {stats['duplicates']} 篇")
+        
         return all_articles
